@@ -133,6 +133,9 @@ struct js_env_s {
     js_unhandled_rejection_cb unhandled_rejection;
     void *unhandled_rejection_data;
 
+    js_stack_emptied_cb stack_emptied;
+    void *stack_emptied_data;
+
     js_dynamic_import_cb dynamic_import;
     void *dynamic_import_data;
   } callbacks;
@@ -737,6 +740,13 @@ js__is_terminating(js_env_t *env) {
 }
 
 static inline void
+js__stack_emptied(js_env_t *env) {
+  if (env->callbacks.stack_emptied == NULL) return;
+
+  env->callbacks.stack_emptied(env, env->callbacks.stack_emptied_data);
+}
+
+static inline void
 js__run_pending_jobs(js_env_t *env) {
   int err;
 
@@ -792,6 +802,8 @@ js__run_microtasks(js_env_t *env) {
   // A checkpoint is where a collection would have run the finalizers of what
   // the JavaScript just run let go of.
   js__run_pending_finalizers(env);
+
+  if (env->depth == 0 && !js__is_terminating(env)) js__stack_emptied(env);
 }
 
 static void
@@ -1225,6 +1237,9 @@ js_create_env(uv_loop_t *loop, js_platform_t *platform, const js_env_options_t *
   env->callbacks.unhandled_rejection = NULL;
   env->callbacks.unhandled_rejection_data = NULL;
 
+  env->callbacks.stack_emptied = NULL;
+  env->callbacks.stack_emptied_data = NULL;
+
   env->callbacks.dynamic_import = NULL;
   env->callbacks.dynamic_import_data = NULL;
 
@@ -1346,6 +1361,14 @@ js_on_unhandled_rejection(js_env_t *env, js_unhandled_rejection_cb cb, void *dat
 }
 
 int
+js_on_stack_emptied(js_env_t *env, js_stack_emptied_cb cb, void *data) {
+  env->callbacks.stack_emptied = cb;
+  env->callbacks.stack_emptied_data = data;
+
+  return 0;
+}
+
+int
 js_on_dynamic_import(js_env_t *env, js_dynamic_import_cb cb, void *data) {
   env->callbacks.dynamic_import = cb;
   env->callbacks.dynamic_import_data = data;
@@ -1379,6 +1402,30 @@ js__report_exception(js_env_t *env) {
 
     js__uncaught_exception(env, error);
   }
+
+  return js__error(env);
+}
+
+// Leave JavaScript entered by a call made with libjs. An exception left pending
+// must be reported by js__report_call_exception() before the stack is emptied.
+static inline void
+js__exit_call(js_env_t *env) {
+  env->depth--;
+
+  if (env->depth == 0 && !JS_HasException(env->context)) js__stack_emptied(env);
+}
+
+static inline int
+js__report_call_exception(js_env_t *env) {
+  if (env->depth > 0) return js__error(env);
+
+  // The uncaught exception handler takes the exception that marks execution as
+  // terminating, so it is checked for first.
+  bool terminating = js__is_terminating(env);
+
+  js__uncaught_exception(env, JS_GetException(env->context));
+
+  if (!terminating) js__stack_emptied(env);
 
   return js__error(env);
 }
@@ -1832,10 +1879,10 @@ js_run_script(js_env_t *env, const char *file, size_t len, int offset, js_value_
 
   if (env->depth == 1) js__run_microtasks(env);
 
-  env->depth--;
+  js__exit_call(env);
 
   if (JS_IsException(value)) {
-    return js__report_exception(env);
+    return js__report_call_exception(env);
   }
 
   if (result == NULL) JS_FreeValue(env->context, value);
@@ -1943,10 +1990,10 @@ js_run_prepared_script(js_env_t *env, js_script_t *script, js_value_t **result) 
 
   if (env->depth == 1) js__run_microtasks(env);
 
-  env->depth--;
+  js__exit_call(env);
 
   if (JS_IsException(value)) {
-    return js__report_exception(env);
+    return js__report_call_exception(env);
   }
 
   if (result == NULL) JS_FreeValue(env->context, value);
@@ -2356,14 +2403,14 @@ js_instantiate_module(js_env_t *env, js_module_t *module, js_module_resolve_cb c
 
   if (env->depth == 1) js__run_microtasks(env);
 
-  env->depth--;
+  js__exit_call(env);
 
   env->resolvers = resolver.next;
 
   if (success < 0) {
     module->state = js_module_uninstantiated;
 
-    return js__report_exception(env);
+    return js__report_call_exception(env);
   }
 
   module->state = js_module_instantiated;
@@ -2439,7 +2486,11 @@ js_run_module(js_env_t *env, js_module_t *module, js_value_t **result) {
     if (env->depth) {
       JS_Throw(env->context, error);
     } else {
+      bool terminating = JS_IsUncatchableError(error);
+
       js__uncaught_exception(env, error);
+
+      if (!terminating) js__stack_emptied(env);
     }
 
     return js__error(env);
@@ -2462,6 +2513,8 @@ js_run_module(js_env_t *env, js_module_t *module, js_value_t **result) {
   }
 
   module->state = js_module_evaluated;
+
+  if (env->depth == 0) js__stack_emptied(env);
 
   if (result == NULL) JS_FreeValue(env->context, value);
   else {
@@ -4132,7 +4185,7 @@ js__conclude_deferred(js_env_t *env, js_deferred_t *deferred, js_value_t *resolu
 
   free(deferred);
 
-  if (JS_IsException(result)) return js__report_exception(env);
+  if (JS_IsException(result)) return js__report_call_exception(env);
 
   if (env->depth == 0) js__run_microtasks(env);
 
@@ -4606,9 +4659,9 @@ js_coerce_to_number(js_env_t *env, js_value_t *value, js_value_t **result) {
 
   if (env->depth == 1) js__run_microtasks(env);
 
-  env->depth--;
+  js__exit_call(env);
 
-  if (JS_IsException(number)) return js__report_exception(env);
+  if (JS_IsException(number)) return js__report_call_exception(env);
 
   js_value_t *wrapper = js__create_handle(env, env->scope);
 
@@ -4629,9 +4682,9 @@ js_coerce_to_string(js_env_t *env, js_value_t *value, js_value_t **result) {
 
   if (env->depth == 1) js__run_microtasks(env);
 
-  env->depth--;
+  js__exit_call(env);
 
-  if (JS_IsException(string)) return js__report_exception(env);
+  if (JS_IsException(string)) return js__report_call_exception(env);
 
   js_value_t *wrapper = js__create_handle(env, env->scope);
 
@@ -4698,9 +4751,9 @@ js_instanceof(js_env_t *env, js_value_t *object, js_value_t *constructor, bool *
 
   if (env->depth == 1) js__run_microtasks(env);
 
-  env->depth--;
+  js__exit_call(env);
 
-  if (success < 0) return js__report_exception(env);
+  if (success < 0) return js__report_call_exception(env);
 
   *result = success;
 
@@ -5725,9 +5778,9 @@ js_get_array_elements(js_env_t *env, js_value_t *array, js_value_t **elements, s
     if (env->depth == 1) js__run_microtasks(env);
 
     if (JS_IsException(value)) {
-      env->depth--;
+      js__exit_call(env);
 
-      return js__report_exception(env);
+      return js__report_call_exception(env);
     }
 
     js_value_t *wrapper = js__create_handle(env, env->scope);
@@ -5739,7 +5792,7 @@ js_get_array_elements(js_env_t *env, js_value_t *array, js_value_t **elements, s
     written++;
   }
 
-  env->depth--;
+  js__exit_call(env);
 
   if (result) *result = written;
 
@@ -5758,13 +5811,13 @@ js_set_array_elements(js_env_t *env, js_value_t *array, js_value_t *const elemen
     if (env->depth == 1) js__run_microtasks(env);
 
     if (success < 0) {
-      env->depth--;
+      js__exit_call(env);
 
-      return js__report_exception(env);
+      return js__report_call_exception(env);
     }
   }
 
-  env->depth--;
+  js__exit_call(env);
 
   return 0;
 }
@@ -5819,10 +5872,10 @@ js__set_integrity_level(js_env_t *env, js_value_t *object, const char *method) {
 
   if (env->depth == 1) js__run_microtasks(env);
 
-  env->depth--;
+  js__exit_call(env);
 
   if (JS_IsException(result)) {
-    return js__report_exception(env);
+    return js__report_call_exception(env);
   }
 
   JS_FreeValue(env->context, result);
@@ -5855,10 +5908,10 @@ js_get_property_names(js_env_t *env, js_value_t *object, js_value_t **result) {
 
   if (env->depth == 1) js__run_microtasks(env);
 
-  env->depth--;
+  js__exit_call(env);
 
   if (err < 0) {
-    return js__report_exception(env);
+    return js__report_call_exception(env);
   }
 
   JSValue array = JS_NewArray(env->context);
@@ -5963,10 +6016,10 @@ js_get_filtered_property_names(js_env_t *env, js_value_t *object, js_key_collect
 
   if (env->depth == 1) js__run_microtasks(env);
 
-  env->depth--;
+  js__exit_call(env);
 
   if (err < 0) {
-    return js__report_exception(env);
+    return js__report_call_exception(env);
   }
 
   JSValue array = JS_NewArray(env->context);
@@ -6058,10 +6111,10 @@ js_get_property(js_env_t *env, js_value_t *object, js_value_t *key, js_value_t *
 
   if (env->depth == 1) js__run_microtasks(env);
 
-  env->depth--;
+  js__exit_call(env);
 
   if (JS_IsException(value)) {
-    return js__report_exception(env);
+    return js__report_call_exception(env);
   }
 
   if (result == NULL) JS_FreeValue(env->context, value);
@@ -6090,10 +6143,10 @@ js_has_property(js_env_t *env, js_value_t *object, js_value_t *key, bool *result
 
   if (env->depth == 1) js__run_microtasks(env);
 
-  env->depth--;
+  js__exit_call(env);
 
   if (success < 0) {
-    return js__report_exception(env);
+    return js__report_call_exception(env);
   }
 
   if (result) *result = success == 1;
@@ -6115,10 +6168,10 @@ js_has_own_property(js_env_t *env, js_value_t *object, js_value_t *key, bool *re
 
   if (env->depth == 1) js__run_microtasks(env);
 
-  env->depth--;
+  js__exit_call(env);
 
   if (success < 0) {
-    return js__report_exception(env);
+    return js__report_call_exception(env);
   }
 
   if (result) *result = success == 1;
@@ -6140,10 +6193,10 @@ js_set_property(js_env_t *env, js_value_t *object, js_value_t *key, js_value_t *
 
   if (env->depth == 1) js__run_microtasks(env);
 
-  env->depth--;
+  js__exit_call(env);
 
   if (success < 0) {
-    return js__report_exception(env);
+    return js__report_call_exception(env);
   }
 
   return 0;
@@ -6163,10 +6216,10 @@ js_delete_property(js_env_t *env, js_value_t *object, js_value_t *key, bool *res
 
   if (env->depth == 1) js__run_microtasks(env);
 
-  env->depth--;
+  js__exit_call(env);
 
   if (success < 0) {
-    return js__report_exception(env);
+    return js__report_call_exception(env);
   }
 
   if (result) *result = success == 1;
@@ -6184,10 +6237,10 @@ js_get_named_property(js_env_t *env, js_value_t *object, const char *name, js_va
 
   if (env->depth == 1) js__run_microtasks(env);
 
-  env->depth--;
+  js__exit_call(env);
 
   if (JS_IsException(value)) {
-    return js__report_exception(env);
+    return js__report_call_exception(env);
   }
 
   if (result == NULL) JS_FreeValue(env->context, value);
@@ -6216,10 +6269,10 @@ js_has_named_property(js_env_t *env, js_value_t *object, const char *name, bool 
 
   if (env->depth == 1) js__run_microtasks(env);
 
-  env->depth--;
+  js__exit_call(env);
 
   if (success < 0) {
-    return js__report_exception(env);
+    return js__report_call_exception(env);
   }
 
   if (result) *result = success == 1;
@@ -6237,10 +6290,10 @@ js_set_named_property(js_env_t *env, js_value_t *object, const char *name, js_va
 
   if (env->depth == 1) js__run_microtasks(env);
 
-  env->depth--;
+  js__exit_call(env);
 
   if (success < 0) {
-    return js__report_exception(env);
+    return js__report_call_exception(env);
   }
 
   return 0;
@@ -6260,10 +6313,10 @@ js_delete_named_property(js_env_t *env, js_value_t *object, const char *name, bo
 
   if (env->depth == 1) js__run_microtasks(env);
 
-  env->depth--;
+  js__exit_call(env);
 
   if (success < 0) {
-    return js__report_exception(env);
+    return js__report_call_exception(env);
   }
 
   if (result) *result = success == 1;
@@ -6281,10 +6334,10 @@ js_get_element(js_env_t *env, js_value_t *object, uint32_t index, js_value_t **r
 
   if (env->depth == 1) js__run_microtasks(env);
 
-  env->depth--;
+  js__exit_call(env);
 
   if (JS_IsException(value)) {
-    return js__report_exception(env);
+    return js__report_call_exception(env);
   }
 
   if (result == NULL) JS_FreeValue(env->context, value);
@@ -6313,10 +6366,10 @@ js_has_element(js_env_t *env, js_value_t *object, uint32_t index, bool *result) 
 
   if (env->depth == 1) js__run_microtasks(env);
 
-  env->depth--;
+  js__exit_call(env);
 
   if (success < 0) {
-    return js__report_exception(env);
+    return js__report_call_exception(env);
   }
 
   if (result) *result = success == 1;
@@ -6334,10 +6387,10 @@ js_set_element(js_env_t *env, js_value_t *object, uint32_t index, js_value_t *va
 
   if (env->depth == 1) js__run_microtasks(env);
 
-  env->depth--;
+  js__exit_call(env);
 
   if (success < 0) {
-    return js__report_exception(env);
+    return js__report_call_exception(env);
   }
 
   return 0;
@@ -6357,10 +6410,10 @@ js_delete_element(js_env_t *env, js_value_t *object, uint32_t index, bool *resul
 
   if (env->depth == 1) js__run_microtasks(env);
 
-  env->depth--;
+  js__exit_call(env);
 
   if (success < 0) {
-    return js__report_exception(env);
+    return js__report_call_exception(env);
   }
 
   if (result) *result = success == 1;
@@ -6612,10 +6665,10 @@ js_call_function(js_env_t *env, js_value_t *recv, js_value_t *function, size_t a
 
   if (env->depth == 1) js__run_microtasks(env);
 
-  env->depth--;
+  js__exit_call(env);
 
   if (JS_IsException(value)) {
-    return js__report_exception(env);
+    return js__report_call_exception(env);
   }
 
   if (result == NULL) JS_FreeValue(env->context, value);
@@ -6648,14 +6701,14 @@ js_call_function_with_checkpoint(js_env_t *env, js_value_t *receiver, js_value_t
 
   js__run_microtasks(env);
 
-  env->depth--;
+  js__exit_call(env);
 
   // Within a call into JavaScript, an exception thrown at the checkpoint must
   // reach that call even if the function itself returned.
   if (JS_IsException(value) || (env->depth && JS_HasException(env->context))) {
     JS_FreeValue(env->context, value);
 
-    return js__report_exception(env);
+    return js__report_call_exception(env);
   }
 
   if (result == NULL) JS_FreeValue(env->context, value);
@@ -6748,10 +6801,10 @@ js_new_instance(js_env_t *env, js_value_t *constructor, size_t argc, js_value_t 
 
   free(args);
 
-  env->depth--;
+  js__exit_call(env);
 
   if (JS_IsException(value)) {
-    return js__report_exception(env);
+    return js__report_call_exception(env);
   }
 
   if (result == NULL) JS_FreeValue(env->context, value);
